@@ -1,0 +1,142 @@
+// Invoked by admin.ps1 with its isolated API and test administrator.
+const { chromium } = require('playwright')
+const assert = require('node:assert/strict')
+const path = require('node:path')
+
+async function run() {
+  const { preview } = await import('vite')
+  const port = Number(process.argv[2])
+  assert.ok(Number.isInteger(port) && port > 0)
+  const server = await preview({
+    root: path.resolve(__dirname, '..'),
+    configFile: false,
+    preview: { host: '127.0.0.1', port: 0, proxy: { '/api': `http://127.0.0.1:${port}` } },
+  })
+  let browser, page
+  try {
+    browser = await chromium.launch({ channel: 'chrome', headless: true })
+    page = await browser.newPage()
+    page.setDefaultTimeout(8000)
+    const errors = []
+    page.on('pageerror', e => errors.push(e.message))
+    const text = value => page.getByText(value, { exact: true }).first()
+    const click = value => text(value).click()
+    const button = name => page.getByRole('button', { name, exact: true })
+    const input = name => page.getByLabel(new RegExp('^' + name + '(?: |$)')).first()
+    const route = async hash => page.evaluate(value => { location.hash = value }, hash)
+    const catalogueResponse = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/items' && response.request().method() === 'GET')
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`)
+    const catalogue = await (await catalogueResponse).json()
+    const cards = page.locator('.product-card')
+    await cards.first().waitFor()
+    assert.equal(catalogue.length, 20)
+    assert.equal(await cards.count(), catalogue.length)
+    for (const item of catalogue) {
+      const link = cards.locator(`a.image-link[href="#/products/${item.id}"]`)
+      assert.equal(await link.count(), 1)
+      assert.equal(await link.locator('img').getAttribute('src'), item.imageUrl)
+    }
+    const images = await cards.locator('img').evaluateAll(nodes => Promise.all(nodes.map(async node => {
+      const photo = new Image()
+      photo.src = node.src
+      await photo.decode()
+      return photo.src
+    })))
+    assert.equal(new Set(images).size, 20)
+    await button('Shop by flavour').click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Mango', exact: true }).click()
+    const mangoDrinks = catalogue.filter(item => item.drink?.flavour === 'Mango')
+    await button(`Show products (${mangoDrinks.length})`).click()
+    assert.equal(await cards.count(), mangoDrinks.length)
+    for (const item of mangoDrinks) await text(`${item.brand} ${item.name}`).waitFor()
+    await button('Clear all filters').click()
+    assert.equal(await cards.count(), catalogue.length)
+    await click('Monster Mango Loco')
+    await text('473 mL').waitFor()
+    await button('Add to cart').first().click()
+    await text('View cart →').waitFor()
+    await route('/checkout')
+    await click('Register')
+    for (const [label, value] of Object.entries({
+      Username: 'browser_buyer', Email: 'buyer@example.test', 'First name': 'Test', 'Last name': 'Buyer',
+      Password: 'test-only-passphrase', 'Confirm password': 'test-only-passphrase',
+      'Shipping address': '1 Example Street', City: 'Toronto', 'Postal code': 'M5V 2T6',
+    })) await input(label).fill(value)
+    await page.getByLabel('Province', { exact: true }).selectOption('Ontario')
+    await button('Register').click()
+    await text('Customer information').waitFor()
+    await page.getByLabel('Simulated payment method').selectOption('demo-declined')
+    await click('Place simulated order')
+    await text('Credit Card Authorization Failed.').waitFor()
+    await page.getByLabel('Use a different test payment method').uncheck()
+    await click('Place simulated order')
+    await text('Order confirmation').waitFor()
+    await page.reload()
+    await text('Order confirmation').waitFor()
+    await click('Purchase history')
+    await click('View details')
+    await text('Order details').waitFor()
+    await route('/account/personal')
+    await click('Edit personal information')
+    await input('First name').fill('Updated')
+    await click('Save changes')
+    await text('Changes saved.').waitFor()
+    await page.reload()
+    await text('Updated Buyer').waitFor()
+    await click('Purchase history')
+    await click('Reorder')
+    await page.getByText('Items added at current catalogue prices.').waitFor()
+    await page.getByLabel('Shopping cart, 1 items').waitFor()
+    await page.getByRole('button', { name: 'Sign out' }).first().click()
+    await text('Shop Energy Drinks').waitFor()
+    console.log('PASS guest cart, registration, decline, approval and purchase history')
+
+    await route('/login?returnTo=%2Fadmin')
+    await input('Username').fill('admin')
+    await input('Password').fill('Canopy-Admin-4413')
+    await button('Sign in').click()
+    await text('Dashboard overview').waitFor()
+    await click('Sales history')
+    await page.locator('tr').filter({ hasText: 'browser_buyer' }).getByText('View details').click()
+    await click('Cancel order')
+    await text('Cancelled').waitFor()
+    await click('Inventory')
+    const stock = page.getByLabel('Stock for Mango Loco', { exact: true })
+    assert.equal(await stock.inputValue(), '24')
+    await stock.fill('26')
+    await page.locator('tr').filter({ hasText: 'Monster Mango Loco' }).getByText('Save stock').click()
+    await text('Stock saved.').waitFor()
+    await click('Customers')
+    await page.locator('tr').filter({ hasText: 'browser_buyer' }).getByText('View customer').click()
+    await click('Disable account')
+    await click('Enable account')
+    await text('Disable account').waitFor()
+    await click('Products')
+    await button('Edit Monster Mango Loco').click()
+    await input('Price').fill('3.95')
+    await click('Save product')
+    await text('Product saved. The catalogue is updated.').waitFor()
+    const mango = page.locator('tr').filter({ hasText: 'Mango Loco' })
+    await mango.getByText('Stock history').click()
+    await mango.getByText(/26 cans/).waitFor()
+    await mango.getByText('Archive', { exact: true }).click()
+    await mango.waitFor({ state: 'detached' })
+    await page.getByLabel('Include archived products').check()
+    await mango.getByText('Restore', { exact: true }).click()
+    await mango.getByText('Archive', { exact: true }).waitFor()
+    await page.getByRole('link', { name: 'Shop', exact: true }).click()
+    await text('Monster Mango Loco').waitFor()
+    assert.match(await cards.filter({ hasText: 'Monster Mango Loco' }).innerText(), /3\.95/)
+    assert.deepEqual(errors, [])
+    console.log('PASS admin cancellation, stock, account access and product editing')
+  } catch (e) {
+    if (page) console.error((await page.locator('body').innerText()).slice(0, 1200))
+    throw e
+  } finally {
+    await browser?.close()
+    await server.close()
+  }
+}
+
+run().catch(e => { console.error(e); process.exitCode = 1 })

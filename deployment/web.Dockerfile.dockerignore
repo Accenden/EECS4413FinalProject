@@ -1,0 +1,9 @@
+**
+!frontend/
+!frontend/**
+!deployment/
+!deployment/store.conf
+**/node_modules
+**/dist
+**/.env*
+**/.git
